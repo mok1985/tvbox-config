@@ -56,6 +56,18 @@ MIRROR_CONFIGS = [
     "https://cdn.jsdelivr.net/gh/qist/tvbox@master/fty.json",
 ]
 
+# 额外盘搜：从王二小的接口里再搬 5 个「综合」盘搜站（用它们自己的 spider 包）
+EXTRA_SOURCES = {
+    "name": "王二小",
+    "config_urls": [
+        "https://9280.kstore.space/newwex.json",
+        "https://d.kstore.dev/download/9280/wex.json",
+        "https://9280.kstore.vip/aiwex.json",
+    ],
+    "keys": ["SoAiHaiYin", "SoAiPanSoo", "SoAiAiPanSo", "SoKaKa", "SoAiQuanPanGuard"],
+    "jar_file": "spider-wangerxiao.jar",
+}
+
 # 要保留的站点 key：删哪个就去掉哪个，加哪个就补上（key 必须在上游配置里存在）
 KEEP = ["点我切源", "MDrive", "玩偶", "seed", "ZPan", "JPan", "YpanSo", "BpanSo", "抠搜", "UC"]
 
@@ -195,6 +207,51 @@ def freeze_spider(spider: str) -> str:
     return f"./{SPIDER_FILE};md5;{actual}"
 
 
+def load_previous_extras():
+    """上一次成功写进配置里的额外站点（源拉不到时用来保持原样）。"""
+    path = HERE / "fty-quark-lite.json"
+    if not path.exists():
+        return []
+    try:
+        old = json.loads(path.read_text(encoding="utf-8"))
+        return [s for s in old.get("sites", []) if s.get("key") in EXTRA_SOURCES["keys"]]
+    except Exception:
+        return []
+
+
+def add_extra_sources(obj):
+    """从王二小的配置里拿 5 个综合盘搜站，各自挂上王二小的 jar（站点级 jar 覆盖）。"""
+    keys = EXTRA_SOURCES["keys"]
+    for url in EXTRA_SOURCES["config_urls"]:
+        try:
+            cfg = json.loads(fetch(url).decode("utf-8-sig", "replace"))
+            found = [s for s in cfg.get("sites", []) if s.get("key") in keys]
+            if len(found) < 3:
+                raise ValueError(f"只找到 {len(found)} 个盘搜站")
+
+            jar_url, sep, expected = str(cfg.get("spider", "")).partition(";md5;")
+            if not jar_url.startswith("http"):
+                jar_url = urllib.parse.urljoin(url, jar_url)
+            data = fetch(jar_url)
+            actual = hashlib.md5(data).hexdigest()
+            if sep and expected.strip().lower() != actual:
+                raise ValueError("王二小爬虫包 md5 不对")
+            (HERE / EXTRA_SOURCES["jar_file"]).write_bytes(data)
+
+            for site in found:
+                site["jar"] = f"./{EXTRA_SOURCES['jar_file']};md5;{actual}"
+            obj["sites"].extend(found)
+            print(f"额外来源 {EXTRA_SOURCES['name']}: 加了 {len(found)} 个盘搜站")
+            return
+        except Exception as exc:  # noqa: BLE001
+            print("额外来源失败:", url, "-", exc)
+
+    old = load_previous_extras()
+    if old:
+        obj["sites"].extend(old)
+        print(f"额外来源这次没拉成，保留上一次的 {len(old)} 个盘搜站")
+
+
 def main() -> int:
     candidates = discover_candidates()
     if not candidates:
@@ -206,6 +263,7 @@ def main() -> int:
             raw = decode_config(fetch(url))
             obj, kept = build_config(raw, url)
             obj["spider"] = freeze_spider(obj["spider"])
+            add_extra_sources(obj)
         except Exception as exc:  # noqa: BLE001
             print("候选不可用:", url, "-", exc)
             continue
