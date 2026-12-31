@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""自动更新夸克盘搜接口。
+
+每次运行：
+1. 打开饭太硬的导航页，找出它当前公布的「饭太硬 / 备用」入口；
+2. 逐个试，拉配置并解出图片里夹带的 JSON；
+3. 只保留 KEEP 里的站点，生成 fty-quark-lite.json / .txt。
+
+地址失效时不用改脚本——它会自己从导航页拿到新地址。
+"""
+
+import base64
+import json
+import re
+import sys
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
+from pathlib import Path
+
+try:  # Windows 控制台默认 GBK，打不出站点名里的 emoji
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+HERE = Path(__file__).resolve().parent
+
+# 饭太硬导航页（从这些页面里找它当前公布的入口）
+NAV_PAGES = [
+    "http://www.xn--sss604efuw.net/",
+    "https://www.xn--sss604efuw.net/",
+    "http://www.xn--sss604efuw.art/",
+    "http://www.xn--sss604efuw.cc/",
+    "http://fty.888484.xyz/",
+    "http://fty.333232.xyz/",
+]
+
+# 兜底：已知能用的接口地址（导航页也打不开时才用）
+FALLBACK_URLS = [
+    "http://www.xn--sss604efuw.net/tv",
+    "http://www.xn--sss604efuw.art/tv",
+    "http://www.xn--sss604efuw.cc/tv",
+]
+
+# 第三方聚合页（导航页全挂时的备用线索：从里面找饭太硬的地址）
+MIRROR_PAGES = [
+    "https://raw.githubusercontent.com/azhansy/ds-tvbox/main/README.md",
+]
+
+# 最后的备胎：别人镜像的饭太硬配置（相对路径会按来源地址补全）
+MIRROR_CONFIGS = [
+    "https://raw.githubusercontent.com/qist/tvbox/master/fty.json",
+    "https://cdn.jsdelivr.net/gh/qist/tvbox@master/fty.json",
+]
+
+# 要保留的站点 key：删哪个就去掉哪个，加哪个就补上（key 必须在上游配置里存在）
+KEEP = ["点我切源", "MDrive", "玩偶", "seed", "ZPan", "JPan", "YpanSo", "BpanSo", "抠搜", "UC"]
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+)
+
+
+class NavParser(HTMLParser):
+    """扒导航页里的 data-clipboard-text 和它后面 <span> 的名字。"""
+
+    def __init__(self):
+        super().__init__()
+        self._pending = None
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if attrs.get("data-clipboard-text"):
+            self._pending = attrs["data-clipboard-text"]
+
+    def handle_data(self, data):
+        if self._pending and data.strip():
+            self.links.append((data.strip(), self._pending))
+            self._pending = None
+
+    def handle_endtag(self, tag):
+        if tag in ("div", "a"):
+            self._pending = None
+
+
+def ascii_url(url: str) -> str:
+    """把中文域名（如 www.饭太硬.cc）转成 punycode。"""
+    parts = urllib.parse.urlsplit(url.strip())
+    host = (parts.hostname or "").encode("idna").decode("ascii")
+    netloc = host
+    if parts.port:
+        netloc += f":{parts.port}"
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path or "/", parts.query, ""))
+
+
+def fetch(url: str) -> bytes:
+    req = urllib.request.Request(ascii_url(url), headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return resp.read()
+
+
+def decode_config(data: bytes) -> str:
+    """上游 /tv 返回一张图，图后面是 ** + base64(JSON)；也兼容直接返回 JSON。"""
+    text = data.decode("utf-8-sig", "replace")
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        return stripped
+    marker = text.rfind("**")
+    if marker < 0:
+        raise ValueError("响应里没有 ** 标记，格式可能变了")
+    b64 = re.sub(r"\s+", "", text[marker + 2 :])
+    return base64.b64decode(b64).decode("utf-8-sig")
+
+
+def discover_candidates():
+    """先读导航页，找出当前的主入口 / 备用入口；读不到就用兜底地址。"""
+    good, other = [], []
+
+    for page in NAV_PAGES:
+        try:
+            page_html = fetch(page).decode("utf-8", "replace")
+        except Exception as exc:  # noqa: BLE001
+            print("导航页失败:", page, "-", exc)
+            continue
+
+        parser = NavParser()
+        try:
+            parser.feed(page_html)
+        except Exception as exc:  # noqa: BLE001
+            print("导航页解析失败:", page, "-", exc)
+            continue
+
+        print(f"导航页 OK: {page}（{len(parser.links)} 个入口）")
+        for label, url in parser.links:
+            print("   ", label, "->", url)
+            if any(word in label for word in ("饭太硬", "备用", "江苏", "福建")):
+                good.append(url)
+            else:
+                other.append(url)
+
+    for mirror in MIRROR_PAGES:
+        try:
+            text = fetch(mirror).decode("utf-8", "replace")
+        except Exception as exc:  # noqa: BLE001
+            print("聚合页失败:", mirror, "-", exc)
+            continue
+        found = re.findall(r"https?://[^\s`\"'<>)\]]+", text)
+        for link in found:
+            if "xn--sss604efuw" in link or "饭太硬" in link:
+                print("聚合页线索:", link)
+                good.append(link)
+
+    return list(dict.fromkeys(good + FALLBACK_URLS + other + MIRROR_CONFIGS))
+
+
+def build_config(raw: str, source_url: str):
+    # 去掉整行 // 注释（上游配置里有注释，标准 JSON 解析器不吃）
+    clean = re.sub(r"(?m)^\s*//.*(?:\r?\n|$)", "", raw)
+    obj = json.loads(clean)
+
+    spider = obj.get("spider")
+    if not isinstance(spider, str) or not spider:
+        raise ValueError("配置里没有 spider 爬虫包")
+    if not spider.startswith("http"):
+        # 镜像配置用的是相对路径，按配置地址补全成绝对地址
+        obj["spider"] = urllib.parse.urljoin(source_url, spider)
+
+    kept = [s for s in obj.get("sites", []) if s.get("key") in KEEP]
+    if len(kept) < 5:
+        raise ValueError(f"只匹配到 {len(kept)} 个站点，可能不是饭太硬的配置或者结构变了")
+
+    for site in kept:
+        if site.get("key") in ("ZPan", "JPan"):
+            site["quickSearch"] = 1
+
+    obj["sites"] = kept
+    obj.pop("lives", None)  # 不要直播
+    return obj, kept
+
+
+def main() -> int:
+    candidates = discover_candidates()
+    if not candidates:
+        print("没有可尝试的地址")
+        return 1
+
+    for url in candidates:
+        try:
+            raw = decode_config(fetch(url))
+            obj, kept = build_config(raw, url)
+        except Exception as exc:  # noqa: BLE001
+            print("候选不可用:", url, "-", exc)
+            continue
+
+        out = json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
+        (HERE / "fty-quark-lite.json").write_text(out, encoding="utf-8")
+        (HERE / "fty-quark-lite.txt").write_text(out, encoding="utf-8")
+
+        print("更新成功，用的是:", url)
+        print(f"已生成: {len(kept)} 个站点")
+        for site in kept:
+            print("   ", site.get("name"), f"[{site.get('key')}]")
+        return 0
+
+    print("所有候选地址都失败；旧文件保留不动")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
