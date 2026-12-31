@@ -11,6 +11,7 @@
 """
 
 import base64
+import hashlib
 import json
 import re
 import sys
@@ -25,6 +26,7 @@ except Exception:
     pass
 
 HERE = Path(__file__).resolve().parent
+SPIDER_FILE = "spider.jar"  # 存进仓库的爬虫包文件名
 
 # 饭太硬导航页（从这些页面里找它当前公布的入口）
 NAV_PAGES = [
@@ -181,6 +183,18 @@ def build_config(raw: str, source_url: str):
     return obj, kept
 
 
+def freeze_spider(spider: str) -> str:
+    """把远程爬虫包下载存到仓库里，并把 spider 改成指向仓库里的相对路径。"""
+    url, sep, expected = spider.partition(";md5;")
+    data = fetch(url)
+    actual = hashlib.md5(data).hexdigest()
+    if sep and expected.strip().lower() != actual:
+        raise ValueError(f"爬虫包 md5 不对: 期望 {expected.strip()} 实际 {actual}")
+    (HERE / SPIDER_FILE).write_bytes(data)
+    print(f"爬虫包已存到仓库: {SPIDER_FILE} ({len(data)} 字节, md5 {actual})")
+    return f"./{SPIDER_FILE};md5;{actual}"
+
+
 def main() -> int:
     candidates = discover_candidates()
     if not candidates:
@@ -191,6 +205,7 @@ def main() -> int:
         try:
             raw = decode_config(fetch(url))
             obj, kept = build_config(raw, url)
+            obj["spider"] = freeze_spider(obj["spider"])
         except Exception as exc:  # noqa: BLE001
             print("候选不可用:", url, "-", exc)
             continue
